@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ssh-harden.sh v4 — интерактивное усиление безопасности SSH (Debian/Ubuntu + ufw)
+# ssh-harden.sh v3 — интерактивное усиление безопасности SSH (Debian/Ubuntu + ufw)
 # Запуск:  sudo ./ssh-harden.sh            (интерактивно)
 #          sudo ./ssh-harden.sh --defaults (рекомендуемые значения, без вопросов)
 # Папка запусков: /root/ssh-harden-backup/<дата-время>/ (backup/, after/, changes.diff, report.txt, restore.sh)
