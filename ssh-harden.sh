@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# ssh-harden.sh v3 — интерактивное усиление безопасности SSH (Debian/Ubuntu + ufw)
+# ssh-harden.sh v4 — интерактивное усиление безопасности SSH (Debian/Ubuntu + ufw)
 # Запуск:  sudo ./ssh-harden.sh            (интерактивно)
 #          sudo ./ssh-harden.sh --defaults (рекомендуемые значения, без вопросов)
-# Бэкапы и отчёт: /root/ssh-harden-backup/<дата-время>/
+# Папка запусков: /root/ssh-harden-backup/<дата-время>/ (backup/, after/, changes.diff, report.txt, restore.sh)
+# Индекс всех запусков: /root/ssh-harden-backup/history.log
 # Экран очищается на каждом шаге, справа — живая панель: бэкап, прогресс, выбранные параметры.
 # Панель включается при ширине терминала от 116 колонок и высоте от 24 строк.
 
@@ -54,6 +55,10 @@ BAK="$CONF.bak.$STAMP"
 DROPDIR=/etc/ssh/sshd_config.d
 BACKUP_ROOT=/root/ssh-harden-backup
 BACKUP_DIR=""
+BK=""                      # подпапка с копиями оригиналов
+HISTORY="$BACKUP_ROOT/history.log"
+PREV=(); PREV_COUNT=0
+CREATED_USERS=(); SVC_CHANGES=(); DRIFT_NOTE=""
 UNREAD=0
 CUR_STEP=0; CUR_TITLE=""
 declare -A NEW OLD
@@ -77,7 +82,8 @@ panel_lines() {
     wrap_pl "$BACKUP_DIR/" "$G$B"
     pl "Конфиг sshd (рядом):" "$D"
     wrap_pl "$BAK" "$G$B"
-    pl "Автооткат: restore.sh в каталоге" "$D"
+    pl "Внутри: backup/ report.txt restore.sh" "$D"
+    pl "Прошлых запусков: $PREV_COUNT" "$D"
   else
     pl "▣ БЭКАП" "$Y$B"
     pl "будет создан на шаге 1" "$D"
@@ -182,6 +188,17 @@ ask_yn() { # ask_yn "вопрос" y|n
 
 cur_val() { sshd -T 2>/dev/null | awk -v k="${1,,}" '$1==k{$1="";sub(/^ /,"");print;exit}'; }
 
+# ───────────────────────── История запусков ─────────────────────────
+fmt_stamp() { local n=$1; echo "${n:0:4}-${n:4:2}-${n:6:2} ${n:9:2}:${n:11:2}:${n:13:2}"; }
+run_summary() { if [[ -s $1/summary.txt ]]; then head -1 "$1/summary.txt"; else echo "не завершён (прерван)"; fi; }
+list_prev() { # последние 5 запусков
+  local i d start=$((PREV_COUNT > 5 ? PREV_COUNT - 5 : 0))
+  for ((i=start; i<PREV_COUNT; i++)); do
+    d=${PREV[$i]}
+    echo "    $(fmt_stamp "${d##*/}")  $(run_summary "$d")"
+  done
+}
+
 # ───────────────────────── Шаг 1. Проверки и бэкап ─────────────────────────
 step 1 "Проверки и бэкап"
 note "Скрипт сменит порт SSH, отключит вход по паролю и настроит ufw."
@@ -204,17 +221,43 @@ if ! command -v ufw >/dev/null; then
   fi
 fi
 
-# Бэкапы: 1) рядом с конфигом (sshd_config.bak.<дата>), 2) единый каталог со всем для отката
-mkdir -p "$BACKUP_ROOT" && chmod 700 "$BACKUP_ROOT"
+# Папка бэкапов: проверяем наличие, смотрим прошлые запуски, создаём новую подпапку с датой и временем
+if [[ -d $BACKUP_ROOT ]]; then
+  mapfile -t PREV < <(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*-[0-9]*' | sort)
+  PREV_COUNT=${#PREV[@]}
+  ok "Папка бэкапов найдена, прошлых запусков: $PREV_COUNT"
+else
+  mkdir -p "$BACKUP_ROOT"
+  ok "Папка бэкапов создана (это первый запуск)"
+fi
+chmod 700 "$BACKUP_ROOT"
 BACKUP_DIR="$BACKUP_ROOT/$STAMP"
-mkdir -p "$BACKUP_DIR/sshd_config.d" "$BACKUP_DIR/ufw" && chmod 700 "$BACKUP_DIR"
+BK="$BACKUP_DIR/backup"
+mkdir -p "$BK/sshd_config.d" "$BK/ufw" "$BACKUP_DIR/after" && chmod 700 "$BACKUP_DIR"
 cp -p "$CONF" "$BAK" || die "Не удалось создать бэкап конфига."
-cp -p "$CONF" "$BACKUP_DIR/sshd_config"
-[[ -d $DROPDIR ]] && cp -pr "$DROPDIR/." "$BACKUP_DIR/sshd_config.d/" 2>/dev/null
-cp -p /etc/ufw/*.rules /etc/ufw/ufw.conf "$BACKUP_DIR/ufw/" 2>/dev/null
-ufw status numbered >"$BACKUP_DIR/ufw-status-before.txt" 2>&1
+cp -p "$CONF" "$BK/sshd_config"
+[[ -d $DROPDIR ]] && cp -pr "$DROPDIR/." "$BK/sshd_config.d/" 2>/dev/null
+cp -p /etc/ufw/*.rules /etc/ufw/ufw.conf "$BK/ufw/" 2>/dev/null
+ufw status >"$BK/ufw-status-before.txt" 2>&1
+sshd -T 2>/dev/null | sort >"$BK/effective-before.txt"
+ok "Создана папка запуска: $STAMP"
 ok "Бэкап конфига рядом: $BAK"
-ok "Каталог бэкапов: $BACKUP_DIR"
+
+# Сверка с прошлым запуском: не менялся ли конфиг вручную после него
+if ((PREV_COUNT > 0)); then
+  LAST=${PREV[$((PREV_COUNT-1))]}
+  if [[ -f $LAST/after/sshd_config ]]; then
+    if ! cmp -s "$LAST/after/sshd_config" "$BK/sshd_config" \
+       || { [[ -d $LAST/after/sshd_config.d ]] && ! diff -rq "$LAST/after/sshd_config.d" "$BK/sshd_config.d" >/dev/null 2>&1; }; then
+      { diff -u "$LAST/after/sshd_config" "$BK/sshd_config"
+        diff -ruN "$LAST/after/sshd_config.d" "$BK/sshd_config.d"; } >"$BACKUP_DIR/drift-since-previous.diff" 2>/dev/null
+      DRIFT_NOTE="Конфиг SSH менялся вне скрипта после запуска $(fmt_stamp "${LAST##*/}")"
+      warn "$DRIFT_NOTE"
+    else
+      ok "Конфиг не менялся с прошлого запуска ($(fmt_stamp "${LAST##*/}"))"
+    fi
+  fi
+fi
 
 OLD_PORT=$(cur_val port); OLD_PORT=${OLD_PORT:-22}
 SVC=ssh; systemctl list-unit-files 2>/dev/null | grep -q '^ssh\.service' || SVC=sshd
@@ -228,11 +271,17 @@ kv "PasswordAuthentication" "$(cur_val passwordauthentication)"
 kv "PermitRootLogin"        "$(cur_val permitrootlogin)"
 kv "Служба"                 "$SVC (socket: $([[ $SOCKET -eq 1 ]] && echo да || echo нет))"
 kv "ufw"                    "$UFW_WAS"
+if ((PREV_COUNT > 0)); then
+  echo; echo -e "  ${B}Предыдущие запуски${N} ${D}(последние 5 из $PREV_COUNT)${N}"
+  list_prev | clip
+else
+  echo; note "Это первый запуск: истории пока нет."
+fi
 ((DEFAULTS)) || { echo; read -r -p "  ⏎ Enter — продолжить... " _; }
 
 rollback() {
   cp -p "$BAK" "$CONF"
-  [[ -d $BACKUP_DIR/sshd_config.d ]] && cp -pr "$BACKUP_DIR/sshd_config.d/." "$DROPDIR/" 2>/dev/null
+  [[ -d $BK/sshd_config.d ]] && cp -pr "$BK/sshd_config.d/." "$DROPDIR/" 2>/dev/null
 }
 
 # ───────────────────────── Шаг 2. Пользователи ─────────────────────────
@@ -255,6 +304,7 @@ create_user() {
   done
   adduser --disabled-password --gecos "" "$name" >/dev/null || die "Не удалось создать пользователя."
   if getent group sudo >/dev/null; then usermod -aG sudo "$name"; else usermod -aG wheel "$name" 2>/dev/null; fi
+  CREATED_USERS+=("$name")
   ok "Создан пользователь $name (группа sudo)"
   note "Вход по паролю через SSH будет отключён; пароль нужен только для sudo."
   if ask_yn "Задать пароль для sudo сейчас?" y; then passwd "$name"; fi
@@ -463,11 +513,11 @@ ask_param MaxAuthTries "число попыток входа за одно со�
 # Подтверждение: сводка было → станет
 ((DEFAULTS)) || refresh
 echo -e "  ${B}Сводка: было → станет${N}"
-echo -e "  ${D}$(pad Параметр 24)$(pad Было 16)Станет${N}"
+echo -e "  ${D}$(pad Параметр 24)$(pad Было 20)Станет${N}"
 for k in "${ORDER[@]}"; do
   o=$(cur_val "$k"); OLD[$k]=$o
   if [[ ${o,,} == "${NEW[$k],,}" ]]; then mark="${D}=${N}"; else mark="${Y}●${N}"; fi
-  echo -e "  $(pad "$k" 24)$(pad "${o:--}" 16)${B}$(pad "${NEW[$k]:0:20}" 20)${N} $mark"
+  echo -e "  $(pad "$k" 24)$(pad "${o:--}" 20)${B}$(pad "${NEW[$k]:0:18}" 18)${N} $mark"
 done
 echo -e "  ${D}● — изменится, = — без изменений${N}"
 echo
@@ -545,6 +595,7 @@ if ((SOCKET)); then
   rm -f /etc/systemd/system/ssh.service.d/00-socket.conf
   systemctl daemon-reload
   systemctl enable "$SVC" >/dev/null 2>&1
+  SVC_CHANGES+=("ssh.socket: включён → отключён (порт задаёт sshd_config)")
   ok "ssh.socket отключён, используется $SVC.service"
 fi
 
@@ -559,6 +610,7 @@ if ((!listening)); then
   rollback; systemctl restart "$SVC"
   die "sshd не слушает порт $PORT. Конфиг восстановлен, правила порта 22 не тронуты."
 fi
+SVC_CHANGES+=("$SVC.service: перезапущен, слушает порт $PORT")
 ok "Служба $SVC перезапущена и слушает порт $PORT"
 
 for old in 22 "$OLD_PORT"; do
@@ -576,7 +628,7 @@ else
   if ((DEFAULTS)); then
     warn "ufw не включён (режим --defaults). Включите вручную: ufw enable"
   elif ask_yn "Включить ufw сейчас?" n; then
-    if ufw --force enable >/dev/null; then ok "ufw включён"; else warn "Не удалось включить ufw"; fi
+    if ufw --force enable >/dev/null; then SVC_CHANGES+=("ufw: выключен → включён"); ok "ufw включён"; else warn "Не удалось включить ufw"; fi
   else
     warn "ufw остаётся выключенным — фаервол не защищает сервер."
   fi
@@ -588,8 +640,8 @@ cat >"$BACKUP_DIR/restore.sh" <<EOF
 # Откат настроек SSH, сделанных ssh-harden.sh ($STAMP)
 set -e
 [[ \$EUID -eq 0 ]] || { echo "Запустите от root"; exit 1; }
-cp -p "$BACKUP_DIR/sshd_config" "$CONF"
-[ -d "$BACKUP_DIR/sshd_config.d" ] && cp -pr "$BACKUP_DIR/sshd_config.d/." "$DROPDIR/"
+cp -p "$BK/sshd_config" "$CONF"
+[ -d "$BK/sshd_config.d" ] && cp -pr "$BK/sshd_config.d/." "$DROPDIR/"
 ufw allow "$OLD_PORT/tcp"
 $( ((SOCKET)) && echo 'systemctl enable --now ssh.socket || true' )
 sshd -t
@@ -603,26 +655,120 @@ ok "Создан скрипт отката: restore.sh"
 # ───────────────────────── Шаг 7. Итоговый отчёт ─────────────────────────
 HOSTADDR=$(hostname -I 2>/dev/null | awk '{print $1}'); HOSTADDR=${HOSTADDR:-<host>}
 
+CH_CONF_ADD=0; CH_CONF_DEL=0; CH_DROP=0; CH_UFW_ADD=0; CH_UFW_DEL=0; CH_PARAMS=0; CH_ANY=0
+CH_LIST=()
+TMPD=""
+
+cnt() { local n; n=$(grep -c "$1" "$2" 2>/dev/null); echo "${n:-0}"; }
+
+compute_changes() { # снимок «после», diff'ы и счётчики
+  local k eff o
+  TMPD=$(mktemp -d)
+  mkdir -p "$BACKUP_DIR/after/sshd_config.d"
+  cp -p "$CONF" "$BACKUP_DIR/after/sshd_config"
+  [[ -d $DROPDIR ]] && cp -pr "$DROPDIR/." "$BACKUP_DIR/after/sshd_config.d/" 2>/dev/null
+  ufw status >"$BACKUP_DIR/after/ufw-status-after.txt" 2>&1
+  sshd -T 2>/dev/null | sort >"$BACKUP_DIR/after/effective-after.txt"
+
+  diff -u --label "ДО    $CONF" --label "ПОСЛЕ $CONF" "$BK/sshd_config" "$CONF" >"$TMPD/conf.diff"
+  diff -ruN "$BK/sshd_config.d" "$BACKUP_DIR/after/sshd_config.d" 2>/dev/null \
+    | sed -E "/^diff /d; s#$BK/sshd_config.d#ДО:    $DROPDIR#; s#$BACKUP_DIR/after/sshd_config.d#ПОСЛЕ: $DROPDIR#; s#[[:space:]][0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+ [+-][0-9]{4}\$##" >"$TMPD/drop.diff"
+  diff -u --label "ufw ДО" --label "ufw ПОСЛЕ" "$BK/ufw-status-before.txt" "$BACKUP_DIR/after/ufw-status-after.txt" >"$TMPD/ufw.diff"
+  diff -u --label "sshd -T ДО" --label "sshd -T ПОСЛЕ" "$BK/effective-before.txt" "$BACKUP_DIR/after/effective-after.txt" >"$TMPD/eff.diff"
+
+  CH_CONF_ADD=$(cnt '^+[^+]' "$TMPD/conf.diff"); CH_CONF_DEL=$(cnt '^-[^-]' "$TMPD/conf.diff")
+  CH_UFW_ADD=$(cnt '^+[^+]' "$TMPD/ufw.diff");   CH_UFW_DEL=$(cnt '^-[^-]' "$TMPD/ufw.diff")
+  CH_DROP=${#DROP_CHANGED[@]}
+
+  CH_LIST=(); CH_PARAMS=0
+  for k in "${ORDER[@]}"; do
+    eff=$(cur_val "$k"); o=${OLD[$k]:-}
+    if [[ ${o,,} != "${eff,,}" ]]; then CH_PARAMS=$((CH_PARAMS+1)); CH_LIST+=("$k|${o:--}|${eff:--}"); fi
+  done
+  CH_ANY=$((CH_CONF_ADD + CH_CONF_DEL + CH_DROP + CH_UFW_ADD + CH_UFW_DEL + CH_PARAMS + ${#CREATED_USERS[@]} + ${#KEYS_ADDED[@]}))
+
+  catd() { if [[ -s $1 ]]; then cat "$1"; else echo "(без изменений)"; fi; }
+  {
+    echo "# ssh-harden — изменения запуска $(fmt_stamp "$STAMP") на $(hostname)"
+    echo "# Строки с '-' удалены, с '+' добавлены. Оригиналы: $BK/"
+    echo; echo "##### 1. $CONF";            catd "$TMPD/conf.diff"
+    echo; echo "##### 2. $DROPDIR/*.conf";  catd "$TMPD/drop.diff"
+    echo; echo "##### 3. Правила ufw";      catd "$TMPD/ufw.diff"
+    echo; echo "##### 4. Фактическая конфигурация (sshd -T)"; catd "$TMPD/eff.diff"
+  } >"$BACKUP_DIR/changes.diff"
+}
+
+show_diff() { # show_diff файл — цветной diff
+  local f=$1 l
+  if [[ ! -s $f ]]; then echo -e "  ${D}(без изменений)${N}"; return; fi
+  while IFS= read -r l; do
+    l=${l:0:$CLIPW}
+    case $l in
+      '+++'*|'---'*) printf '  %s%s%s\n' "$D" "$l" "$N" ;;
+      '@@'*)         printf '  %s%s%s\n' "$C" "$l" "$N" ;;
+      '+'*)          printf '  %s%s%s\n' "$G" "$l" "$N" ;;
+      '-'*)          printf '  %s%s%s\n' "$R" "$l" "$N" ;;
+      *)             printf '  %s\n' "$l" ;;
+    esac
+  done <"$f"
+}
+
+chtag() { # chtag 1|0 "текст"
+  if [[ $1 == 1 ]]; then echo -e "  ${Y}${B}$(pad "[ИЗМЕНЕНО]" 17)${N}$2"
+  else echo -e "  ${D}$(pad "[БЕЗ ИЗМЕНЕНИЙ]" 17)$2${N}"; fi
+}
+
+changes_summary() { # сводка «что именно изменилось» — общая для экрана и отчёта
+  local k o n
+  chtag $((CH_CONF_ADD + CH_CONF_DEL > 0 ? 1 : 0)) "sshd_config: +$CH_CONF_ADD / −$CH_CONF_DEL строк"
+  chtag $((CH_PARAMS > 0 ? 1 : 0))                 "параметры sshd: изменено $CH_PARAMS из ${#ORDER[@]}"
+  chtag $((CH_DROP > 0 ? 1 : 0))                   "drop-in файлы: изменено ${CH_DROP}"
+  chtag $((CH_UFW_ADD + CH_UFW_DEL > 0 ? 1 : 0))   "правила ufw: +$CH_UFW_ADD / −$CH_UFW_DEL строк"
+  chtag 1                                          "служба $SVC перезапущена"
+  chtag $((${#CREATED_USERS[@]} > 0 ? 1 : 0))      "созданные пользователи: ${#CREATED_USERS[@]}"
+  chtag $((${#KEYS_ADDED[@]} > 0 ? 1 : 0))         "добавленные ключи: ${#KEYS_ADDED[@]}"
+  if [[ -n $DRIFT_NOTE ]]; then
+    echo -e "  ${Y}$(pad "[ВНИМАНИЕ]" 17)${N}$DRIFT_NOTE"
+  fi
+  if ((CH_ANY == 0)); then
+    echo; echo -e "  ${G}${B}Конфигурация уже соответствовала выбранным значениям — изменений нет.${N}"
+  fi
+}
+
 print_report() { # полный отчёт на всю ширину терминала
-  local W=$((COLS-2 < 72 ? COLS-2 : 72)) k eff o st u sudo_mark d w f
+  local W=$((COLS-2 < 72 ? COLS-2 : 72)) k eff o st u sudo_mark d w f i e
   CLIPW=$((COLS-2))
   echo -e "${C}${B}$(rep ━ $W)${N}"
-  echo -e "${B}  ОТЧЁТ SSH HARDENING · $(date '+%Y-%m-%d %H:%M:%S') · $(hostname)${N}"
+  echo -e "${B}  ОТЧЁТ SSH HARDENING · $(fmt_stamp "$STAMP") · $(hostname)${N}"
   echo -e "${C}${B}$(rep ━ $W)${N}"
 
-  section "1. Что было сделано"
-  for d in "${DONE[@]}"; do echo -e "  ${G}[OK]${N} $d"; done
+  section "1. Что изменилось (сводка)"
+  changes_summary
 
-  section "2. Параметры sshd (применённые значения)"
+  section "2. Параметры sshd: было → стало"
   echo -e "  ${D}$(pad Параметр 24)$(pad Было 22)$(pad Стало 22)Статус${N}"
   for k in "${ORDER[@]}"; do
-    eff=$(cur_val "$k")
-    [[ $k == Port ]] && o=$OLD_PORT || o=${OLD[$k]}
-    if [[ ${o,,} == "${eff,,}" ]]; then st="${D}без изменений${N}"; else st="${G}изменено${N}"; fi
+    eff=$(cur_val "$k"); o=${OLD[$k]:-}
+    if [[ ${o,,} == "${eff,,}" ]]; then st="${D}без изменений${N}"; else st="${Y}${B}изменено${N}"; fi
     echo -e "  $(pad "$k" 24)$(pad "${o:--}" 22)$(pad "${eff:--}" 22)$st"
   done
 
-  section "3. Пользователи и ключи"
+  section "3. Точные изменения в файлах (diff)"
+  echo -e "  ${B}3.1 $CONF${N}";  show_diff "$TMPD/conf.diff"
+  echo; echo -e "  ${B}3.2 $DROPDIR/*.conf${N}"; show_diff "$TMPD/drop.diff"
+  echo; echo -e "  ${B}3.3 Правила ufw${N}"; show_diff "$TMPD/ufw.diff"
+  echo; echo -e "  ${D}Полный diff (включая sshd -T): $BACKUP_DIR/changes.diff${N}"
+
+  section "4. Службы и фаервол"
+  if ((${#SVC_CHANGES[@]})); then for e in "${SVC_CHANGES[@]}"; do echo -e "  ${G}•${N} $e"; done
+  else echo -e "  ${D}Без изменений${N}"; fi
+  kv "ufw до"    "$UFW_WAS"
+  kv "ufw после" "$(ufw status | head -1)"
+  echo -e "  ${D}Текущие правила:${N}"
+  ufw status numbered | sed '1,/^$/d' | sed 's/^/    /' | clip
+
+  section "5. Пользователи и ключи"
+  if ((${#CREATED_USERS[@]})); then echo -e "  ${G}Создано:${N} ${CREATED_USERS[*]}"; fi
   for u in "${ALLOWED[@]}"; do
     sudo_mark="без sudo"; id -nG "$u" | grep -qwE 'sudo|wheel|admin' && sudo_mark="sudo"
     echo -e "  ${B}$u${N} ${D}($sudo_mark, ключей: $(key_count "$u"))${N}"
@@ -630,37 +776,43 @@ print_report() { # полный отчёт на всю ширину термин
   done
   if ((${#KEYS_ADDED[@]})); then
     echo -e "  ${D}Добавлено в этом запуске:${N}"
-    for k in "${KEYS_ADDED[@]}"; do echo "      + $k"; done
+    for k in "${KEYS_ADDED[@]}"; do echo "      + $k" | clip; done
   fi
 
-  section "4. Фаервол ufw"
-  kv "Было" "$UFW_WAS"
-  kv "Стало" "$(ufw status | head -1)"
-  echo -e "  ${D}Текущие правила:${N}"
-  ufw status numbered | sed '1,/^$/d' | sed 's/^/    /' | clip
+  section "6. Журнал действий"
+  for d in "${DONE[@]}"; do echo -e "  ${G}[OK]${N} $d"; done
 
-  section "5. Где лежат бэкапы"
-  kv "Каталог бэкапов"       "${G}${B}$BACKUP_DIR/${N}"
+  section "7. История запусков"
+  if ((PREV_COUNT > 0)); then
+    echo -e "  ${D}Предыдущие (последние 5 из $PREV_COUNT):${N}"; list_prev | clip
+  else
+    echo -e "  ${D}Это был первый запуск${N}"
+  fi
+  echo -e "  ${B}Этот запуск:${N} $(fmt_stamp "$STAMP")  $SUMMARY"
+  [[ -n $DRIFT_NOTE ]] && echo -e "  ${Y}$DRIFT_NOTE${N}  ${D}(diff: drift-since-previous.diff)${N}"
+  kv "Индекс всех запусков" "$HISTORY"
+
+  section "8. Где лежат бэкапы"
+  kv "Корневая папка"        "${G}${B}$BACKUP_ROOT/${N}"
+  kv "Папка этого запуска"   "${G}${B}$BACKUP_DIR/${N}"
   kv "Конфиг sshd (рядом)"   "${G}${B}$BAK${N}"
-  kv "  ├ sshd_config"       "копия конфига до изменений"
-  kv "  ├ sshd_config.d/"    "копии drop-in файлов до изменений"
-  kv "  ├ ufw/"              "правила ufw до изменений"
-  kv "  ├ ufw-status-before.txt" "ufw status до изменений"
+  kv "  ├ backup/"           "оригиналы до изменений:"
+  kv "  │   sshd_config, sshd_config.d/, ufw/" ""
+  kv "  │   ufw-status-before.txt, effective-before.txt" ""
+  kv "  ├ after/"            "состояние после изменений"
+  kv "  ├ changes.diff"      "что именно изменилось"
+  kv "  ├ report.txt"        "этот отчёт"
   kv "  ├ restore.sh"        "автоматический откат"
-  kv "  └ report.txt"        "этот отчёт"
-  if ((${#DROP_CHANGED[@]})); then
-    echo -e "  ${D}Изменённые drop-in файлы (оригиналы — в каталоге бэкапов):${N}"
-    for f in "${DROP_CHANGED[@]}"; do echo "      $f"; done
-  fi
+  kv "  └ summary.txt"       "краткий итог (для списка запусков)"
 
-  section "6. Предупреждения"
+  section "9. Предупреждения"
   if ((${#WARNS[@]})); then
     for w in "${WARNS[@]}"; do echo -e "  ${Y}[ВНИМАНИЕ]${N} $w"; done
   else
     echo -e "  ${G}Предупреждений нет${N}"
   fi
 
-  section "7. Как откатиться"
+  section "10. Как откатиться"
   echo "  Автоматически:"
   echo -e "    ${B}sudo bash $BACKUP_DIR/restore.sh${N}"
   echo "  Вручную:"
@@ -675,22 +827,21 @@ print_report() { # полный отчёт на всю ширину термин
   echo
 }
 
-summary_screen() { # краткая сводка в левой области, пока справа висит панель
-  local k o eff mark
+summary_screen() { # краткая сводка слева, панель справа
+  local item k o n
   section "Что изменилось"
-  echo -e "  ${D}$(pad Параметр 24)$(pad Было 16)Стало${N}"
-  for k in "${ORDER[@]}"; do
-    eff=$(cur_val "$k")
-    [[ $k == Port ]] && o=$OLD_PORT || o=${OLD[$k]}
-    if [[ ${o,,} == "${eff,,}" ]]; then mark="${D}=${N}"; else mark="${Y}●${N}"; fi
-    echo -e "  $(pad "$k" 24)$(pad "${o:--}" 16)${B}$(pad "${eff:0:20}" 20)${N} $mark"
-  done
+  changes_summary
+  if ((CH_PARAMS > 0)); then
+    echo; echo -e "  ${D}$(pad Параметр 24)$(pad Было 20)Стало${N}"
+    for item in "${CH_LIST[@]}"; do
+      IFS='|' read -r k o n <<<"$item"
+      echo -e "  $(pad "$k" 24)$(pad "${o:0:19}" 20)${B}${n:0:22}${N}"
+    done
+  fi
   section "Бэкап"
   echo -e "  ${G}${B}$BACKUP_DIR/${N}"
   echo -e "  ${G}${B}$BAK${N}"
-  echo -e "  ${D}Откат: sudo bash $BACKUP_DIR/restore.sh${N}"
-  section "Итог"
-  echo -e "  Предупреждений: ${#WARNS[@]} · ключей добавлено: ${#KEYS_ADDED[@]}"
+  echo -e "  ${D}Что именно изменилось: changes.diff · откат: restore.sh${N}"
   echo
   bar "$BGR" "⚠  НЕ ЗАКРЫВАЙТЕ ТЕКУЩУЮ СЕССИЮ!"
   bar "$BGR" "Откройте НОВОЕ окно и проверьте вход:"
@@ -700,7 +851,17 @@ summary_screen() { # краткая сводка в левой области, �
 
 step 7 "Итоговый отчёт"
 STEP_ST[7]=done
+compute_changes
 draw_panel
+
+if ((CH_ANY == 0)); then
+  SUMMARY="изменений нет (уже настроено)"
+else
+  SUMMARY="порт ${OLD[Port]:-$OLD_PORT}→${NEW[Port]} · изм. параметров: $CH_PARAMS · ключей +${#KEYS_ADDED[@]}"
+fi
+echo "$SUMMARY" >"$BACKUP_DIR/summary.txt"
+printf '%s | %s | %s\n' "$(fmt_stamp "$STAMP")" "$STAMP" "$SUMMARY" >>"$HISTORY"
+chmod 600 "$HISTORY" "$BACKUP_DIR/summary.txt" "$BACKUP_DIR/changes.diff"
 
 TMP_REPORT=$(mktemp)
 print_report >"$TMP_REPORT"
@@ -715,5 +876,5 @@ else
   clear_screen
   cat "$TMP_REPORT"
 fi
-rm -f "$TMP_REPORT"
+rm -rf "$TMP_REPORT" "$TMPD"
 echo -e "${D}  Отчёт сохранён: $BACKUP_DIR/report.txt${N}"
