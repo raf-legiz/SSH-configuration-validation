@@ -224,7 +224,9 @@ state_set() {
 }
 
 run() { # run КОМАНДА... — показывает и выполняет команду, пишет в журнал
-  ui_cmd "$*"
+  local shown="$*"
+  shown="${shown/#f2b /sudo fail2ban-rs }"
+  ui_cmd "$shown"
   "$@"
   local rc=$?
   log_action "rc=$rc: $*"
@@ -732,17 +734,23 @@ do_wizard() {
   state_set config_checked 0
 
   # dry-run на журнале
-  if $SUDO test -f "$LOG_PATH"; then
+  local DRY_LOG="$LOG_PATH"
+  if [ "$LOG_BACKEND" = "systemd" ]; then
+    DRY_LOG="$RAF_DIR/.journal-sample.log"
+    ui_info "auth.log нет — берём последние записи SSH из journald для проверки."
+    $SUDO journalctl "$JMATCH" -o short --no-pager -n 5000 >"$DRY_LOG" 2>/dev/null
+  fi
+  if $SUDO test -s "$DRY_LOG"; then
     ui_info "Пробный прогон журнала без блокировок (dry-run):"
-    ui_cmd "sudo fail2ban-rs dry-run $LOG_PATH --jail sshd"
-    if f2b dry-run "$LOG_PATH" --jail sshd; then
+    ui_cmd "sudo fail2ban-rs dry-run $DRY_LOG --jail sshd"
+    if f2b dry-run "$DRY_LOG" --jail sshd; then
       ui_ok "dry-run прошёл без ошибок."
       state_set config_checked 1
     else
       ui_warn "dry-run завершился с ошибкой — проверьте файл (пункт 6)."
     fi
   else
-    ui_warn "Файла $LOG_PATH нет, dry-run пропущен."
+    ui_warn "Журнал $DRY_LOG пуст или не найден, dry-run пропущен (пункт 6 повторит проверку)."
   fi
 
   extra_jails_wizard
@@ -1124,6 +1132,34 @@ do_status() {
   ui_pause
 }
 
+list_jails() { # имена jail из config.toml и config.d/*.toml
+  $SUDO sh -c "cat '$F2B_CONF' '$F2B_CONFD'/*.toml 2>/dev/null" |
+    sed -n 's/^\[jail\.\([A-Za-z0-9_-]*\)\].*/\1/p' | sort -u
+}
+
+pick_jail() { # результат в VAL; выбор только из существующих jail
+  local -a js=()
+  local i
+  mapfile -t js < <(list_jails)
+  if ((${#js[@]} == 0)); then
+    ui_warn "Не удалось прочитать список jail из конфига."
+    ask_value "Имя jail" "sshd" v_name "Только латиница, цифры, дефис, подчёркивание."
+    return 0
+  fi
+  if ((${#js[@]} == 1)); then
+    VAL="${js[0]}"
+    ui_info "Jail: ${C_BLD}$VAL${C_RST}"
+    return 0
+  fi
+  echo
+  for i in "${!js[@]}"; do printf '   %s%d.%s %s\n' "$C_CYN" $((i + 1)) "$C_RST" "${js[$i]}"; done
+  while true; do
+    ask_value "Номер jail" "1" v_int "Введите номер из списка."
+    if ((VAL >= 1 && VAL <= ${#js[@]})); then VAL="${js[$((VAL - 1))]}"; return 0; fi
+    ui_warn "Нет такого номера."
+  done
+}
+
 do_manual_ban() {
   ui_screen "5. Ручной бан и разбан"
   need_f2b || return 0
@@ -1136,7 +1172,7 @@ do_manual_ban() {
   [ "$c" = "1" ] || [ "$c" = "2" ] || return 0
   ask_value "IP-адрес (например 203.0.113.5)" "" v_ip "Нужен корректный IP без маски."
   local ip="$VAL"
-  ask_value "Имя jail" "sshd" v_name "Только латиница, цифры, дефис, подчёркивание."
+  pick_jail
   local jail="$VAL"
   if [ "$c" = "1" ]; then
     if [ -n "$CLIENT_IP" ] && [ "$ip" = "$CLIENT_IP" ]; then
@@ -1172,7 +1208,15 @@ do_check_filter() {
       run f2b regex --pattern "$pat" --line "$line"
       ;;
     2)
-      ask_value "Путь к журналу" "/var/log/auth.log" v_any
+      local def_log="/var/log/auth.log"
+      if ! $SUDO test -f "$def_log"; then
+        def_log="$RAF_DIR/.journal-sample.log"
+        local u="ssh.service"
+        systemctl list-unit-files 2>/dev/null | grep -q '^sshd\.service' && u="sshd.service"
+        $SUDO journalctl "_SYSTEMD_UNIT=$u" -o short --no-pager -n 5000 >"$def_log" 2>/dev/null
+        ui_info "auth.log нет — взяли записи SSH из journald: $def_log"
+      fi
+      ask_value "Путь к журналу" "$def_log" v_any
       local lp="$VAL"
       ask_value "Имя jail" "sshd" v_name "Только латиница, цифры, дефис, подчёркивание."
       if run f2b dry-run "$lp" --jail "$VAL"; then
