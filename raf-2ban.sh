@@ -3,13 +3,14 @@
 #  RAF F2B Manager — меню для установки и обслуживания fail2ban-rs (Ubuntu)
 #  Запуск:  bash ~/RAF/raf-f2b.sh      (от обычного пользователя, не от root)
 #  Команды, которым нужны права, выполняются через sudo.
+#  Управление: стрелки ↑/↓ + Enter, цифры (быстрый переход), q или й — выход.
 #  Источник: статья про fail2ban-rs и ТЗ «RAF F2B Manager».
 # ==============================================================================
 
 set -u
 set -o pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 APP_NAME="RAF F2B Manager"
 
 # ------------------------------------------------------------------------------
@@ -51,9 +52,17 @@ touch "$LOG_FILE" "$STATE_FILE" 2>/dev/null
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   C_RST=$'\e[0m'; C_BLD=$'\e[1m'; C_DIM=$'\e[2m'
   C_RED=$'\e[31m'; C_GRN=$'\e[32m'; C_YEL=$'\e[33m'; C_CYN=$'\e[36m'
+  C_INV=$'\e[7m'
 else
   C_RST=""; C_BLD=""; C_DIM=""; C_RED=""; C_GRN=""; C_YEL=""; C_CYN=""
+  C_INV=""
 fi
+
+# Без UTF-8 длина русских строк считается в байтах и рамка «ползёт».
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *UTF-8*|*utf8*|*UTF8*) ;;
+  *) locale -a 2>/dev/null | grep -qi 'c\.utf' && export LC_ALL=C.UTF-8 ;;
+esac
 
 case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
   *UTF-8*|*utf8*|*UTF8*) UTF=1 ;;
@@ -65,13 +74,13 @@ if [ "$UTF" -eq 1 ]; then
   B_ML="╠"; B_MR="╣"; B_MT="╦"; B_MB="╩"
   T_TL="┌"; T_TR="┐"; T_BL="└"; T_BR="┘"; T_H="─"; T_V="│"
   T_ML="├"; T_MR="┤"; T_MT="┬"; T_MB="┴"; T_X="┼"
-  S_OK="✔"; S_NO="○"; S_ON="█"; S_OFF="░"
+  S_OK="✔"; S_NO="○"; S_ON="█"; S_OFF="░"; S_PTR="▶"
 else
   B_TL="+"; B_TR="+"; B_BL="+"; B_BR="+"; B_H="="; B_V="|"
   B_ML="+"; B_MR="+"; B_MT="+"; B_MB="+"
   T_TL="+"; T_TR="+"; T_BL="+"; T_BR="+"; T_H="-"; T_V="|"
   T_ML="+"; T_MR="+"; T_MT="+"; T_MB="+"; T_X="+"
-  S_OK="v"; S_NO="o"; S_ON="#"; S_OFF="-"
+  S_OK="v"; S_NO="o"; S_ON="#"; S_OFF="-"; S_PTR=">"
 fi
 
 LW=42   # ширина левой панели (меню)
@@ -144,6 +153,41 @@ ask_value() { # ask_value "Вопрос" "по умолчанию" ВАЛИДА�
     if [ -z "$validator" ] || "$validator" "$ans"; then VAL="$ans"; return 0; fi
     ui_warn "$errmsg"
   done
+}
+
+# Чтение одной клавиши без Enter. Результат в KEY:
+#   up down home end enter esc, либо сам символ.
+KEY=""
+read_key() {
+  local k rest=""
+  KEY=""
+  IFS= read -rsn1 k || return 1
+  if [ "$k" = $'\e' ]; then
+    IFS= read -rsn2 -t 0.05 rest 2>/dev/null
+    case "$rest" in
+      '[A'|'OA') KEY=up ;;
+      '[B'|'OB') KEY=down ;;
+      '[H'|'OH') KEY=home ;;
+      '[F'|'OF') KEY=end ;;
+      *) KEY=esc ;;
+    esac
+  elif [ -z "$k" ]; then
+    KEY=enter
+  else
+    KEY="$k"
+  fi
+}
+
+# read_one ИМЯ_ПЕРЕМЕННОЙ — одна клавиша для подменю (без Enter), с эхом.
+read_one() {
+  local _k
+  read_key || exit 0
+  case "$KEY" in
+    enter|esc|up|down|home|end) _k="" ;;
+    *) _k="$KEY" ;;
+  esac
+  printf '%s\n' "$_k"
+  printf -v "$1" '%s' "$_k"
 }
 
 # ------------------------------------------------------------------------------
@@ -279,22 +323,22 @@ checklist_compute() {
 checklist_lines() { # печатает строки правой панели в массив RLINES
   RLINES=()
   checklist_compute
-  local i n=${#CK_LABEL[@]} done=0
+  local i n=${#CK_LABEL[@]} cnt=0
   RLINES+=(" ${C_BLD}ЧЕК-ЛИСТ${C_RST}")
   RLINES+=(" $C_DIM$(rep "$T_H" 29)$C_RST")
   for ((i = 0; i < n; i++)); do
     if [ "${CK_OK[$i]}" = "1" ]; then
       RLINES+=(" ${C_GRN}${S_OK}${C_RST} ${CK_LABEL[$i]}")
-      ((done++))
+      cnt=$((cnt + 1))
     else
       RLINES+=(" ${C_DIM}${S_NO} ${CK_LABEL[$i]}${C_RST}")
     fi
   done
   RLINES+=(" $C_DIM$(rep "$T_H" 29)$C_RST")
-  RLINES+=(" Готово: ${C_BLD}${done}${C_RST} из ${n}")
+  RLINES+=(" Готово: ${C_BLD}${cnt}${C_RST} из ${n}")
   local bar_on bar_off
-  bar_on="$(rep "$S_ON" $((done * 20 / n)))"
-  bar_off="$(rep "$S_OFF" $((20 - done * 20 / n)))"
+  bar_on="$(rep "$S_ON" $((cnt * 20 / n)))"
+  bar_off="$(rep "$S_OFF" $((20 - cnt * 20 / n)))"
   RLINES+=(" ${C_GRN}${bar_on}${C_RST}${C_DIM}${bar_off}${C_RST}")
 }
 
@@ -323,6 +367,24 @@ bans_count() {
   fi
 }
 
+MENU_NUM=(1 2 3 4 5 6 7 8 9 10 11 12 0)
+MENU_TXT=(
+  "Установить fail2ban-rs"
+  "Настроить config.toml (мастер)"
+  "Забаненные IP (таблица)"
+  "Состояние и статистика"
+  "Забанить / разбанить IP вручную"
+  "Проверить фильтр на логе"
+  "Читать журнал службы"
+  "Отключить / включить fail2ban-rs"
+  "Резервные копии конфига"
+  "Обновить fail2ban-rs"
+  "Удалить fail2ban-rs и данные"
+  "Удалить этот скрипт"
+  "Выход"
+)
+SEL=0
+
 render_main() {
   local ver="—" cols
   have_f2b && ver="$("$F2B_BIN" --version 2>/dev/null | head -1)"
@@ -334,19 +396,16 @@ render_main() {
   LL+=(" Версия:  ${ver}")
   LL+=(" Баны:    $(bans_count)")
   LL+=(" $C_DIM$(rep "$T_H" 38)$C_RST")
-  LL+=(" ${C_CYN} 1.${C_RST} Установить fail2ban-rs")
-  LL+=(" ${C_CYN} 2.${C_RST} Настроить config.toml (мастер)")
-  LL+=(" ${C_CYN} 3.${C_RST} Забаненные IP (таблица)")
-  LL+=(" ${C_CYN} 4.${C_RST} Состояние и статистика")
-  LL+=(" ${C_CYN} 5.${C_RST} Забанить / разбанить IP вручную")
-  LL+=(" ${C_CYN} 6.${C_RST} Проверить фильтр на логе")
-  LL+=(" ${C_CYN} 7.${C_RST} Читать журнал службы")
-  LL+=(" ${C_CYN} 8.${C_RST} Отключить / включить fail2ban-rs")
-  LL+=(" ${C_CYN} 9.${C_RST} Резервные копии конфига")
-  LL+=(" ${C_CYN}10.${C_RST} Обновить fail2ban-rs")
-  LL+=(" ${C_CYN}11.${C_RST} Удалить fail2ban-rs и данные")
-  LL+=(" ${C_CYN}12.${C_RST} Удалить этот скрипт")
-  LL+=(" ${C_CYN} 0.${C_RST} Выход")
+
+  local mi txt
+  for mi in "${!MENU_NUM[@]}"; do
+    if [ "$mi" -eq "$SEL" ]; then
+      txt="$(printf ' %s%2s. %s' "$S_PTR" "${MENU_NUM[$mi]}" "${MENU_TXT[$mi]}")"
+      LL+=("${C_INV}$(padr "$txt" $((LW - 1)))${C_RST}")
+    else
+      LL+=("  ${C_CYN}$(printf '%2s' "${MENU_NUM[$mi]}").${C_RST} ${MENU_TXT[$mi]}")
+    fi
+  done
 
   checklist_lines
 
@@ -376,7 +435,6 @@ render_main() {
     echo
     for x in "${RLINES[@]}"; do printf '%s\n' "$x"; done
   fi
-  if [ -n "$SUDO" ] && ! have_f2b; then :; fi
 }
 
 # ------------------------------------------------------------------------------
@@ -510,6 +568,7 @@ detect_ssh_port() {
   printf '%s' "$p"
 }
 
+LAST_BACKUP=""
 backup_conf() { # backup_conf [метка]
   [ -f "$F2B_CONF" ] || return 0
   local dest="$BACKUP_DIR/config.toml.$(date '+%F_%H-%M-%S')${1:+.$1}"
@@ -523,7 +582,6 @@ backup_conf() { # backup_conf [метка]
   ui_err "Не удалось сделать резервную копию."
   return 1
 }
-LAST_BACKUP=""
 
 wiz_step() { echo; ui_title "Шаг $1. $2"; }
 
@@ -822,10 +880,10 @@ extra_jails_wizard() {
   for n in $names; do
     if ! v_name "$n"; then ui_warn "Пропускаем «$n»: недопустимое имя."; continue; fi
     ui_cmd "fail2ban-rs gen-config $n | sudo tee $F2B_CONFD/$n.toml"
-    if "$F2B_BIN" gen-config "$n" 2>/dev/null | $SUDO tee "$F2B_CONFD/$n.toml" >/dev/null && [ -s "$F2B_CONFD/$n.toml" ]; then
+    if "$F2B_BIN" gen-config "$n" 2>/dev/null | $SUDO tee "$F2B_CONFD/$n.toml" >/dev/null && $SUDO test -s "$F2B_CONFD/$n.toml"; then
       ui_ok "Создан $F2B_CONFD/$n.toml"
       local lp
-      lp="$(grep -m1 '^log_path' "$F2B_CONFD/$n.toml" 2>/dev/null | sed 's/.*= *"\(.*\)".*/\1/')"
+      lp="$($SUDO grep -m1 '^log_path' "$F2B_CONFD/$n.toml" 2>/dev/null | sed 's/.*= *"\(.*\)".*/\1/')"
       if [ -n "$lp" ] && $SUDO test -f "$lp"; then
         ui_info "Пробный прогон: $lp"
         f2b dry-run "$lp" --jail "$n" || ui_warn "dry-run для $n завершился с ошибкой."
@@ -890,13 +948,13 @@ bans_sorted() {
 }
 
 draw_table() { # читает строки TSV из $1
-  local data="$1" now line n=0 jail ip b e left
+  local data="$1" now n=0 jail ip b e left
   local -a R_N=() R_IP=() R_J=() R_B=() R_E=() R_L=()
   now="$(date +%s)"
   BAN_IP=(); BAN_JAIL=()
   while IFS=$'\t' read -r jail ip b e; do
     [ -z "$ip" ] && continue
-    ((n++))
+    n=$((n + 1))
     BAN_IP+=("$ip"); BAN_JAIL+=("$jail")
     R_N+=("$n"); R_IP+=("$ip"); R_J+=("$(trunc "$jail" 18)")
     R_B+=("$([ "$b" = "0" ] && echo '—' || fmt_time "$b")")
@@ -984,8 +1042,8 @@ do_bans() {
     echo "   1. Разбанить IP по номеру      4. Сохранить список в файл"
     echo "   2. Сортировка                  5. Обновить"
     echo "   3. Фильтр по jail              0. Назад"
-    printf '\n Ваш выбор: '
-    read -r choice || exit 0
+    printf '\n Ваш выбор (одна клавиша): '
+    read_one choice
     case "$choice" in
       1)
         if ((${#BAN_IP[@]} == 0)); then ui_warn "Список пуст."; ui_pause; continue; fi
@@ -1012,7 +1070,7 @@ do_bans() {
         ui_ok "Сохранено: $out"; ui_pause
         ;;
       5|"") ;;
-      0) return 0 ;;
+      0|q|Q|й|Й) return 0 ;;
       *) ui_warn "Неизвестный пункт." ;;
     esac
   done
@@ -1053,7 +1111,7 @@ do_manual_ban() {
   echo "   1. Забанить IP"
   echo "   2. Разбанить IP"
   echo "   0. Назад"
-  local c; printf '\n Ваш выбор: '; read -r c || exit 0
+  local c; printf '\n Ваш выбор (одна клавиша): '; read_one c
   [ "$c" = "1" ] || [ "$c" = "2" ] || return 0
   ask_value "IP-адрес (например 203.0.113.5)" "" v_ip "Нужен корректный IP без маски."
   local ip="$VAL"
@@ -1081,7 +1139,7 @@ do_check_filter() {
   echo "   1. Проверить один шаблон на одной строке журнала"
   echo "   2. Прогнать файл журнала через jail (dry-run)"
   echo "   0. Назад"
-  local c; printf '\n Ваш выбор: '; read -r c || exit 0
+  local c; printf '\n Ваш выбор (одна клавиша): '; read_one c
   case "$c" in
     1)
       ui_hint "Шаблон должен содержать метку <HOST>. Пример строки:"
@@ -1089,7 +1147,7 @@ do_check_filter() {
       local pat line
       printf ' %s?%s Шаблон (regex): ' "$C_YEL" "$C_RST"; read -r pat || exit 0
       printf ' %s?%s Строка журнала: ' "$C_YEL" "$C_RST"; read -r line || exit 0
-      [ -z "$pat" ] || [ -z "$line" ] && { ui_warn "Нужны и шаблон, и строка."; ui_pause; return 0; }
+      if [ -z "$pat" ] || [ -z "$line" ]; then ui_warn "Нужны и шаблон, и строка."; ui_pause; return 0; fi
       run f2b regex --pattern "$pat" --line "$line"
       ;;
     2)
@@ -1108,7 +1166,7 @@ do_check_filter() {
   ui_pause
 }
 
-on_int_follow() { :; }
+FOLLOWING=0
 do_journal() {
   ui_screen "7. Журнал службы"
   ui_hint "Отдельного файла журнала у fail2ban-rs нет: записи хранит journald."
@@ -1119,7 +1177,7 @@ do_journal() {
   echo "   3. Записи за сегодня"
   echo "   4. Только ошибки и предупреждения"
   echo "   0. Назад"
-  local c; printf '\n Ваш выбор: '; read -r c || exit 0
+  local c; printf '\n Ваш выбор (одна клавиша): '; read_one c
   ensure_sudo || return 0
   case "$c" in
     1) $SUDO journalctl -u "$F2B_SERVICE" -n 50 --no-pager ;;
@@ -1147,7 +1205,7 @@ do_toggle() {
   echo "   4. Включить и запустить"
   echo "   5. Перезапустить"
   echo "   0. Назад"
-  local c; printf '\n Ваш выбор: '; read -r c || exit 0
+  local c; printf '\n Ваш выбор (одна клавиша): '; read_one c
   case "$c" in
     1|2|3)
       ui_warn "Сервер останется без защиты от подбора паролей."
@@ -1197,14 +1255,14 @@ do_backups() {
     echo "   a. Создать копию сейчас        d. Показать отличия копии от текущего"
     echo "   r. Восстановить копию          c. Удалить старые (оставить 10)"
     echo "   0. Назад"
-    local c; printf '\n Ваш выбор: '; read -r c || exit 0
+    local c; printf '\n Ваш выбор (одна клавиша): '; read_one c
     case "$c" in
       a) ensure_sudo && [ -f "$F2B_CONF" ] && backup_conf manual; ui_pause ;;
       d|r)
-        ((${#files[@]} == 0)) && { ui_warn "Копий нет."; ui_pause; continue; }
+        if ((${#files[@]} == 0)); then ui_warn "Копий нет."; ui_pause; continue; fi
         ask_value "Номер копии" "1" v_int
         local f="${files[$((VAL - 1))]:-}"
-        [ -z "$f" ] && { ui_warn "Нет такой копии."; ui_pause; continue; }
+        if [ -z "$f" ]; then ui_warn "Нет такой копии."; ui_pause; continue; fi
         if [ "$c" = "d" ]; then
           diff -u "$f" "$F2B_CONF" 2>/dev/null | less -R || true
         else
@@ -1218,11 +1276,11 @@ do_backups() {
         ;;
       c)
         if ((${#files[@]} > 10)); then
-          ask_yn "Удалить ${#files[@]}-10 старых копий?" n && printf '%s\n' "${files[@]:10}" | xargs -r rm -f -- && ui_ok "Готово."
+          ask_yn "Удалить $((${#files[@]} - 10)) старых копий?" n && printf '%s\n' "${files[@]:10}" | xargs -r rm -f -- && ui_ok "Готово."
         else ui_info "Удалять нечего."; fi
         ui_pause
         ;;
-      0) return 0 ;;
+      0|q|Q|й|Й) return 0 ;;
     esac
   done
 }
@@ -1345,8 +1403,9 @@ do_self_delete() {
 # ------------------------------------------------------------------------------
 #  Главный цикл
 # ------------------------------------------------------------------------------
-FOLLOWING=0
 on_int() {
+  stty sane 2>/dev/null
+  tput cnorm 2>/dev/null
   if [ "$FOLLOWING" -eq 1 ]; then return 0; fi
   echo; ui_warn "Прервано. Возврат в главное меню."
   sleep 1
@@ -1355,13 +1414,42 @@ on_int() {
 trap on_int INT
 
 main() {
-  local choice
-  if [ -z "$SUDO" ]; then :; fi
+  if [ ! -t 0 ] || [ ! -t 1 ]; then
+    echo "Запустите скрипт в интерактивном терминале:  bash $SELF_PATH" >&2
+    exit 1
+  fi
+  trap 'tput cnorm 2>/dev/null; stty sane 2>/dev/null' EXIT
+
+  local n=${#MENU_NUM[@]} act k2 i
   while true; do
     render_main
-    printf '\n Ваш выбор [0-12]: '
-    read -r choice || exit 0
-    case "$choice" in
+    printf '\n %s↑↓%s выбор · %sEnter%s открыть · %sцифра%s быстрый переход · %sq%s выход\n' \
+      "$C_CYN" "$C_RST" "$C_CYN" "$C_RST" "$C_CYN" "$C_RST" "$C_CYN" "$C_RST"
+    tput civis 2>/dev/null
+    read_key || exit 0
+    tput cnorm 2>/dev/null
+    act=""
+    case "$KEY" in
+      up|k)   SEL=$(((SEL + n - 1) % n)) ;;
+      down|j) SEL=$(((SEL + 1) % n)) ;;
+      home)   SEL=0 ;;
+      end)    SEL=$((n - 1)) ;;
+      enter|" ") act="${MENU_NUM[$SEL]}" ;;
+      q|Q|й|Й) act=0 ;;
+      [0-9])
+        act="$KEY"
+        if [ "$KEY" = "1" ]; then
+          k2=""
+          IFS= read -rsn1 -t 0.8 k2 || true
+          case "$k2" in 0|1|2) act="1$k2" ;; esac
+        fi
+        ;;
+    esac
+    [ -z "$act" ] && continue
+    for i in "${!MENU_NUM[@]}"; do
+      [ "${MENU_NUM[$i]}" = "$act" ] && SEL=$i
+    done
+    case "$act" in
       1) do_install ;;
       2) do_wizard ;;
       3) do_bans ;;
@@ -1374,9 +1462,7 @@ main() {
       10) do_update ;;
       11) do_uninstall ;;
       12) do_self_delete ;;
-      0|q|Q) clear 2>/dev/null; echo " До встречи!"; exit 0 ;;
-      "") ;;
-      *) ui_warn "Нет такого пункта: $choice"; sleep 1 ;;
+      0) clear 2>/dev/null; echo " До встречи!"; exit 0 ;;
     esac
   done
 }
