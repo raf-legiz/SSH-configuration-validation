@@ -47,6 +47,27 @@ chmod 700 "$RAF_DIR" 2>/dev/null
 touch "$LOG_FILE" "$STATE_FILE" 2>/dev/null
 
 # ------------------------------------------------------------------------------
+#  Запуск через «curl ... | bash»: ввод с клавиатуры занят самим скриптом,
+#  поэтому сохраняем его в ~/RAF и перезапускаем уже с настоящим терминалом.
+# ------------------------------------------------------------------------------
+SCRIPT_URL="${RAF_SCRIPT_URL:-https://raw.githubusercontent.com/raf-legiz/SSH-configuration-validation/refs/heads/main/raf-2ban.sh}"
+if [ ! -t 0 ]; then
+  if ( : </dev/tty ) 2>/dev/null && command -v curl >/dev/null 2>&1; then
+    if curl -fsSL "$SCRIPT_URL" -o "$RAF_DIR/$SCRIPT_NAME.tmp" && bash -n "$RAF_DIR/$SCRIPT_NAME.tmp" 2>/dev/null; then
+      mv -f -- "$RAF_DIR/$SCRIPT_NAME.tmp" "$RAF_DIR/$SCRIPT_NAME"
+      chmod 700 "$RAF_DIR/$SCRIPT_NAME"
+      exec bash "$RAF_DIR/$SCRIPT_NAME" </dev/tty
+    fi
+    rm -f -- "$RAF_DIR/$SCRIPT_NAME.tmp"
+    echo "Не удалось скачать скрипт: $SCRIPT_URL" >&2
+    exit 1
+  fi
+  echo "Нужен терминал и curl. Скачайте и запустите так:" >&2
+  echo "  curl -fsSL $SCRIPT_URL -o ~/raf-f2b.sh && bash ~/raf-f2b.sh" >&2
+  exit 1
+fi
+
+# ------------------------------------------------------------------------------
 #  ОФОРМЛЕНИЕ  (весь внешний вид собран здесь; меняется одним блоком)
 # ------------------------------------------------------------------------------
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
